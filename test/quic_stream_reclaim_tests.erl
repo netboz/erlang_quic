@@ -7,6 +7,66 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
+%% Keep every previous stream open. New MAX_STREAMS credit must unblock
+%% the next open without a FIN, a second connection or a readiness poll.
+live_stream_credit_test() ->
+    {ok, #{name := Name, port := Port} = Srv} = quic_test_echo_server:start(#{
+        max_streams_bidi => 1,
+        max_streams_uni => 0
+    }),
+    try
+        {ok, Conn} = quic:connect("127.0.0.1", Port, quic_test_echo_server:client_opts(), self()),
+        try
+            receive
+                {quic, Conn, {connected, _}} -> ok
+            after 5000 -> error(no_connection)
+            end,
+            {ok, First} = quic:open_stream(Conn),
+            echo(Conn, First),
+            {ok, Pids} = quic:get_server_connections(Name),
+            [Server] = lists:usort(Pids),
+            ?assertEqual({error, stream_limit}, quic:open_stream(Conn)),
+            ?assertEqual({error, stream_limit}, quic:open_unidirectional_stream(Conn)),
+            ?assertEqual(
+                {error, badarg},
+                quic:setopts(Server, [{max_streams_bidi, 42}, {max_streams_uni, -1}])
+            ),
+            ?assertEqual(
+                {error, badarg}, quic:setopts(Server, [{max_streams_bidi, (1 bsl 60) + 1}])
+            ),
+            ok = quic:setopts(Server, [{max_streams_bidi, 2}, {max_streams_uni, 1}]),
+            await_credit(Conn, bidi, 2),
+            await_credit(Conn, uni, 1),
+            {ok, Second} = quic:open_stream(Conn),
+            {ok, _} = quic:open_unidirectional_stream(Conn),
+            ok = quic:setopts(Server, [{max_streams_bidi, 1}, {max_streams_bidi, 2}]),
+            echo(Conn, Second),
+            ?assertEqual({error, stream_limit}, quic:open_stream(Conn)),
+            ok = quic:setopts(Server, [{max_streams_bidi, 3}]),
+            await_credit(Conn, bidi, 3),
+            {ok, Third} = quic:open_stream(Conn),
+            echo(Conn, Third),
+            echo(Conn, First)
+        after
+            quic:safe_close(Conn)
+        end
+    after
+        quic_test_echo_server:stop(Srv)
+    end.
+
+echo(Conn, Sid) ->
+    ok = quic:send_data(Conn, Sid, <<"ready">>, false),
+    receive
+        {quic, Conn, {stream_data, Sid, <<"ready">>, false}} -> ok
+    after 5000 -> error({no_echo, Sid})
+    end.
+
+await_credit(Conn, Direction, Expected) ->
+    receive
+        {quic, Conn, {streams_available, Direction, Count}} -> ?assertEqual(Expected, Count)
+    after 5000 -> error({no_credit, Direction})
+    end.
+
 %% After a graceful FIN-close on both directions, the connection's stream
 %% map returns to ~empty instead of growing one entry per stream.
 reclaim_after_fin_test_() ->

@@ -72,8 +72,17 @@ transparently.
 | `idle_timeout` | integer | 30000 | Idle timeout in ms |
 | `max_data` | integer | 10485760 | Connection-level receive limit |
 | `max_stream_data` | integer | 1048576 | Per-stream receive limit |
-| `max_streams_bidi` | integer | 100 | Max bidirectional streams |
-| `max_streams_uni` | integer | 100 | Max unidirectional streams |
+| `max_streams_bidi` | integer | 100 | Initial bidirectional stream credit for the peer |
+| `max_streams_uni` | integer | 100 | Initial unidirectional stream credit for the peer |
+
+To let the peer open more streams while earlier streams remain active,
+call `quic:setopts(Conn, [{max_streams_bidi, Count}])` or use
+`max_streams_uni` for one-way streams. The count includes all streams
+opened so far in that direction, even closed ones. Closing streams also
+returns credit automatically. Smaller or repeated counts have no effect.
+If an open returns `{error, stream_limit}`, wait for
+`{quic, Conn, {streams_available, Direction, Count}}` for `bidi` or `uni`
+before opening again.
 
 ### Datagram Options (RFC 9221)
 

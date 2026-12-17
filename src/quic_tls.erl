@@ -906,16 +906,13 @@ encode_handshake_message(Type, Body) ->
     <<Type:8, Length:24, Body/binary>>.
 
 %% @doc Decode a TLS handshake message.
-%% Returns {Type, Body, Rest} or {error, Reason}.
+%% A CRYPTO frame can split either the four-byte header or the body.
 -spec decode_handshake_message(binary()) ->
-    {ok, {non_neg_integer(), binary()}, binary()}
-    | {error, term()}.
+    {ok, {non_neg_integer(), binary()}, binary()} | {error, incomplete}.
 decode_handshake_message(<<Type:8, Length:24, Body:Length/binary, Rest/binary>>) ->
     {ok, {Type, Body}, Rest};
-decode_handshake_message(<<_Type:8, Length:24, Data/binary>>) when byte_size(Data) < Length ->
-    {error, incomplete};
-decode_handshake_message(_) ->
-    {error, invalid}.
+decode_handshake_message(Data) when is_binary(Data) ->
+    {error, incomplete}.
 
 %%====================================================================
 %% Internal Functions

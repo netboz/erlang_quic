@@ -54,9 +54,18 @@ also advertise `secp256r1`.
 | `idle_timeout` | integer | 30000 | Idle timeout in ms (0 = disabled) |
 | `max_data` | integer | 10485760 | Connection-level flow control limit |
 | `max_stream_data` | integer | 1048576 | Per-stream flow control limit |
-| `max_streams_bidi` | integer | 100 | Max bidirectional streams |
-| `max_streams_uni` | integer | 100 | Max unidirectional streams |
+| `max_streams_bidi` | integer | 100 | Initial bidirectional stream credit for the peer |
+| `max_streams_uni` | integer | 100 | Initial unidirectional stream credit for the peer |
 | `max_datagram_frame_size` | integer | 0 | Datagram support (0 = disabled, RFC 9221) |
+
+To let the peer open more streams while earlier streams remain active,
+call `quic:setopts(Conn, [{max_streams_bidi, Count}])` or use
+`max_streams_uni` for one-way streams. The count includes all streams
+opened so far in that direction, even closed ones. Closing streams also
+returns credit automatically. Smaller or repeated counts have no effect.
+If an open returns `{error, stream_limit}`, wait for
+`{quic, Conn, {streams_available, Direction, Count}}` for `bidi` or `uni`
+before opening again.
 
 ### Socket Options
 
@@ -359,7 +368,7 @@ The server tracks migration state in the connection record:
 ```erlang
 %% Set appropriate limits to prevent resource exhaustion
 #{
-    max_streams_bidi => 100,       % Limit concurrent streams
+    max_streams_bidi => 100,       % Initial stream credit
     max_streams_uni => 100,
     max_data => 10 * 1024 * 1024,  % 10 MB connection limit
     max_stream_data => 1024 * 1024, % 1 MB per stream

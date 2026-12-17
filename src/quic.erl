@@ -17,6 +17,8 @@
 %%% <ul>
 %%%   <li>`{quic, Conn, {connected, Info}}' - Connection established</li>
 %%%   <li>`{quic, Conn, {stream_opened, StreamId}}' - Stream opened</li>
+%%%   <li>`{quic, Conn, {streams_available, Direction, Count}}' - An exhausted
+%%%       stream allowance increased. Count is cumulative for that direction.</li>
 %%%   <li>`{quic, Conn, {closed, Reason}}' - Connection closed</li>
 %%%   <li>`{quic, Conn, {transport_error, Code, Reason}}' - Transport error</li>
 %%%   <li>`{quic, Conn, {stream_data, StreamId, Bin, Fin}}' - Data received</li>
@@ -539,7 +541,9 @@ when
 datagram_stats(Conn) when is_pid(Conn) ->
     quic_connection:datagram_stats(Conn).
 
-%% @doc Set connection options.
+%% @doc Increase a live connection's cumulative peer stream allowance.
+%% `max_streams_bidi' and `max_streams_uni' use the absolute counts from
+%% RFC 9000 section 19.11. Repeated or smaller grants have no effect.
 -spec setopts(Conn, Opts) -> ok | {error, term()} when
     Conn :: pid(),
     Opts :: [{atom(), term()}].

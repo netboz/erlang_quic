@@ -15,6 +15,21 @@
 %% RFC 9001 Section 4.1 - TLS Handshake Messages
 %%====================================================================
 
+finished_split_across_crypto_frames_test() ->
+    Verify = <<0:256>>,
+    Message = quic_tls:build_finished(Verify),
+    lists:foreach(
+        fun(N) ->
+            <<First:N/binary, Rest/binary>> = Message,
+            ?assertEqual({error, incomplete}, quic_tls:decode_handshake_message(First)),
+            ?assertEqual(
+                {ok, {?TLS_FINISHED, Verify}, <<42>>},
+                quic_tls:decode_handshake_message(<<First/binary, Rest/binary, 42>>)
+            )
+        end,
+        lists:seq(0, byte_size(Message) - 1)
+    ).
+
 %% ClientHello must include quic_transport_parameters extension
 client_hello_contains_transport_params_test() ->
     TransportParams = #{

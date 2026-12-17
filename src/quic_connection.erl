@@ -59,6 +59,9 @@
 ).
 -dialyzer([no_match]).
 
+%% The low two bits of a 62-bit stream ID encode direction and initiator.
+-define(STREAM_COUNT_SPACE, (1 bsl 60)).
+
 %% API
 -export([
     start_link/4,
@@ -2054,8 +2057,14 @@ connected({call, From}, {get_stream_deadline, StreamId}, State) ->
         {error, Reason} ->
             {keep_state, State, [{reply, From, {error, Reason}}]}
     end;
-connected({call, From}, {setopts, _Opts}, State) ->
-    {keep_state, State, [{reply, From, ok}]};
+connected({call, From}, {setopts, Opts}, State) ->
+    case is_list(Opts) andalso lists:all(fun valid_stream_option/1, Opts) of
+        true ->
+            Updated = lists:foldl(fun grant_streams/2, State, Opts),
+            {keep_state, flush_dirty_timers(flush_socket_batch(Updated)), [{reply, From, ok}]};
+        false ->
+            {keep_state, State, [{reply, From, {error, badarg}}]}
+    end;
 connected(
     {call, From},
     get_send_queue_info,
@@ -4761,20 +4770,22 @@ process_frame(Level, {max_stream_data, _, _}, State) when Level =/= app ->
     State#state{close_reason = {protocol_violation, max_stream_data_wrong_level}};
 %% MAX_STREAMS: Peer is increasing the number of streams we can open
 %% RFC 9000 Section 19.11: MAX_STREAMS is only allowed in 1-RTT packets
-process_frame(app, {max_streams, bidi, Max}, #state{max_streams_bidi_remote = Current} = State) ->
-    case Max > Current of
-        true ->
-            State#state{max_streams_bidi_remote = Max};
-        false ->
-            State
-    end;
-process_frame(app, {max_streams, uni, Max}, #state{max_streams_uni_remote = Current} = State) ->
-    case Max > Current of
-        true ->
-            State#state{max_streams_uni_remote = Max};
-        false ->
-            State
-    end;
+process_frame(app, {max_streams, _, Max}, State) when Max > ?STREAM_COUNT_SPACE ->
+    close_with_transport_error(
+        ?QUIC_FRAME_ENCODING_ERROR, <<"MAX_STREAMS exceeds stream ID space">>, State
+    );
+process_frame(app, {max_streams, bidi, Max}, #state{max_streams_bidi_remote = Current} = State) when
+    Max > Current
+->
+    streams_available(bidi, State#state.next_stream_id_bidi, Current, Max, State),
+    State#state{max_streams_bidi_remote = Max};
+process_frame(app, {max_streams, uni, Max}, #state{max_streams_uni_remote = Current} = State) when
+    Max > Current
+->
+    streams_available(uni, State#state.next_stream_id_uni, Current, Max, State),
+    State#state{max_streams_uni_remote = Max};
+process_frame(app, {max_streams, _, _}, State) ->
+    State;
 process_frame(Level, {max_streams, _, _}, State) when Level =/= app ->
     %% Protocol violation: MAX_STREAMS only allowed in 1-RTT packets
     ?LOG_WARNING(#{what => invalid_max_streams_level, level => Level}, ?QUIC_LOG_META),
@@ -5260,9 +5271,7 @@ process_tls_messages(Level, Data, State) ->
             process_tls_messages(Level, Rest, State1);
         {error, incomplete} ->
             %% Buffer the incomplete data for next CRYPTO frame
-            State#state{tls_buffer = maps:put(Level, Data, State#state.tls_buffer)};
-        {error, _Err} ->
-            State
+            State#state{tls_buffer = maps:put(Level, Data, State#state.tls_buffer)}
     end.
 
 %% Process individual TLS messages
@@ -7445,14 +7454,37 @@ peer_stream_kind(StreamId) ->
         false -> bidi_peer_initiated
     end.
 
+%% Signal only the transition from no more IDs to an available ID.
+streams_available(Direction, NextId, Current, Max, #state{owner = Owner}) when
+    NextId bsr 2 =:= Current
+->
+    Owner ! {quic, self(), {streams_available, Direction, Max}};
+streams_available(_, _, _, _, _) ->
+    ok.
+
+valid_stream_option({Key, N}) when Key =:= max_streams_bidi; Key =:= max_streams_uni ->
+    is_integer(N) andalso N >= 0 andalso N =< ?STREAM_COUNT_SPACE;
+valid_stream_option(_) ->
+    false.
+
+%% Manual grants and automatic reclamation advance the same wire count.
+grant_streams({max_streams_bidi, N}, #state{max_streams_bidi_local = Old} = State) when
+    N > Old, N =< ?STREAM_COUNT_SPACE
+->
+    send_frame({max_streams, bidi, N}, State#state{max_streams_bidi_local = N});
+grant_streams({max_streams_uni, N}, #state{max_streams_uni_local = Old} = State) when
+    N > Old, N =< ?STREAM_COUNT_SPACE
+->
+    send_frame({max_streams, uni, N}, State#state{max_streams_uni_local = N});
+grant_streams(_, State) ->
+    State.
+
 credit_peer_on_reclaim(StreamId, Role, State) ->
     case stream_class(StreamId, Role) of
         {bidi, peer} ->
-            N = State#state.max_streams_bidi_local + 1,
-            send_frame({max_streams, bidi, N}, State#state{max_streams_bidi_local = N});
+            grant_streams({max_streams_bidi, State#state.max_streams_bidi_local + 1}, State);
         {uni, peer} ->
-            N = State#state.max_streams_uni_local + 1,
-            send_frame({max_streams, uni, N}, State#state{max_streams_uni_local = N});
+            grant_streams({max_streams_uni, State#state.max_streams_uni_local + 1}, State);
         _ ->
             State
     end.
