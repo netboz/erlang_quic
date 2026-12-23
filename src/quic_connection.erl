@@ -6381,8 +6381,6 @@ do_process_stream_data_buffered(StreamId, Offset, Data, Fin, State) ->
             {ok, S} ->
                 S;
             error ->
-                %% New stream from peer - notify owner
-                Owner ! {quic, self(), {stream_opened, StreamId}},
                 %% Use peer's limits for streams they initiate
                 InitSendMaxData = get_peer_stream_limit(bidi_peer_initiated, State),
                 InitRecvMaxData = get_local_recv_limit(bidi_peer_initiated, State),
@@ -6405,34 +6403,19 @@ do_process_stream_data_buffered(StreamId, Offset, Data, Fin, State) ->
                     recv_offset = 0,
                     recv_max_data = InitRecvMaxData,
                     recv_fin = false,
-                    recv_buffer = #{},
                     final_size = undefined
                 }
         end,
 
-    %% RFC 9000 Section 4.1: Check receive flow control limits BEFORE buffering
+    %% Validate offsets and count only missing bytes. Do not slice the
+    %% payload, change the buffer or notify the owner until admission.
     EndOffset = Offset + DataSize,
     RecvMaxData = Stream#stream_state.recv_max_data,
-
-    %% Check if this would exceed our receive buffer limit (malicious peer protection)
-    RecvBuffer =
-        case Stream#stream_state.recv_buffer of
-            B when is_map(B) -> B;
-            _ -> #{}
-        end,
     CurrentOffset = Stream#stream_state.recv_offset,
-    IsDuplicate = Offset < CurrentOffset orelse maps:is_key(Offset, RecvBuffer),
-
-    %% Only check buffer limit for new (non-duplicate) data
-    BufferOverflow =
-        case IsDuplicate of
-            true -> false;
-            false -> RecvBufferBytes + DataSize > ?MAX_RECV_BUFFER_BYTES
-        end,
-
-    case {EndOffset > RecvMaxData, DataReceived + DataSize > MaxDataLocal, BufferOverflow} of
-        {true, _, _} ->
-            %% Stream-level flow control violation - RFC 9000 Section 4.1
+    Buffer = Stream#stream_state.recv_buffer,
+    ExistingFinalSize = Stream#stream_state.final_size,
+    case check_stream_range(Offset, EndOffset, Fin, Stream) of
+        stream_flow_control_error ->
             ?LOG_WARNING(
                 #{
                     what => stream_flow_control_violation,
@@ -6442,300 +6425,326 @@ do_process_stream_data_buffered(StreamId, Offset, Data, Fin, State) ->
                 },
                 ?QUIC_LOG_META
             ),
-            %% Send FLOW_CONTROL_ERROR and close connection
-            CloseFrame =
-                {connection_close, transport, ?QUIC_FLOW_CONTROL_ERROR, 0,
-                    <<"stream flow control violation">>},
-            send_frame(CloseFrame, State#state{close_reason = stream_flow_control_error});
-        {_, true, _} ->
-            %% Connection-level flow control violation - RFC 9000 Section 4.1
+            reject_stream_range(
+                stream_flow_control_error,
+                ?QUIC_FLOW_CONTROL_ERROR,
+                <<"stream flow control violation">>,
+                State
+            );
+        final_size_error ->
+            ?LOG_WARNING(
+                #{
+                    what => final_size_error,
+                    stream_id => StreamId,
+                    existing => ExistingFinalSize,
+                    end_offset => EndOffset
+                },
+                ?QUIC_LOG_META
+            ),
+            reject_stream_range(
+                final_size_error,
+                ?QUIC_FINAL_SIZE_ERROR,
+                <<"stream final size mismatch">>,
+                State
+            );
+        {Added, _} when DataReceived + Added > MaxDataLocal ->
             ?LOG_WARNING(
                 #{
                     what => connection_flow_control_violation,
-                    recv => DataReceived + DataSize,
+                    recv => DataReceived + Added,
                     max => MaxDataLocal
                 },
                 ?QUIC_LOG_META
             ),
-            %% Send FLOW_CONTROL_ERROR and close connection
-            CloseFrame =
-                {connection_close, transport, ?QUIC_FLOW_CONTROL_ERROR, 0,
-                    <<"connection flow control violation">>},
-            send_frame(CloseFrame, State#state{close_reason = connection_flow_control_error});
-        {_, _, true} ->
-            %% Receive buffer overflow - malicious peer sending too much out-of-order data
+            reject_stream_range(
+                connection_flow_control_error,
+                ?QUIC_FLOW_CONTROL_ERROR,
+                <<"connection flow control violation">>,
+                State
+            );
+        {Added, _} when RecvBufferBytes + Added > ?MAX_RECV_BUFFER_BYTES ->
             ?LOG_WARNING(
                 #{
                     what => recv_buffer_overflow,
                     stream_id => StreamId,
                     recv_buffer_bytes => RecvBufferBytes,
-                    data_size => DataSize,
+                    data_size => Added,
                     max_bytes => ?MAX_RECV_BUFFER_BYTES
                 },
                 ?QUIC_LOG_META
             ),
-            %% Send FLOW_CONTROL_ERROR and close connection
-            CloseFrame =
-                {connection_close, transport, ?QUIC_FLOW_CONTROL_ERROR, 0,
-                    <<"recv buffer overflow">>},
-            send_frame(CloseFrame, State#state{close_reason = recv_buffer_overflow});
-        _ ->
-            %% Flow control OK - check final size consistency before buffering
-
-            %% RFC 9000 Section 4.5: Validate final size when FIN received
-            ExistingFinalSize = Stream#stream_state.final_size,
-            FinalSizeError =
-                Fin andalso
-                    ExistingFinalSize =/= undefined andalso
-                    ExistingFinalSize =/= EndOffset,
-
-            case FinalSizeError of
+            reject_stream_range(
+                recv_buffer_overflow,
+                ?QUIC_FLOW_CONTROL_ERROR,
+                <<"recv buffer overflow">>,
+                State
+            );
+        {NewBytesReceived, Ranges} ->
+            case is_map_key(StreamId, Streams) of
+                true -> ok;
+                false -> Owner ! {quic, self(), {stream_opened, StreamId}}
+            end,
+            FinalSize =
+                case Fin of
+                    true -> EndOffset;
+                    false -> ExistingFinalSize
+                end,
+            NewDataReceivedVal = DataReceived + NewBytesReceived,
+            {DeliverData, NewBuffer} = receive_stream_range(
+                Ranges, Data, Offset, CurrentOffset, Buffer
+            ),
+            DeliveredBytes = byte_size(DeliverData),
+            NewRecvOffset = CurrentOffset + DeliveredBytes,
+            DeliverFin =
+                FinalSize =:= NewRecvOffset andalso not Stream#stream_state.recv_fin,
+            case DeliveredBytes > 0 orelse DeliverFin of
                 true ->
-                    %% FINAL_SIZE_ERROR: FIN indicates different final size
-                    ?LOG_WARNING(
-                        #{
-                            what => final_size_error,
-                            stream_id => StreamId,
-                            existing => ExistingFinalSize,
-                            fin_offset => EndOffset
-                        },
-                        ?QUIC_LOG_META
-                    ),
-                    CloseFrame =
-                        {connection_close, transport, ?QUIC_FINAL_SIZE_ERROR, 0,
-                            <<"FIN final size mismatch">>},
-                    send_frame(CloseFrame, State#state{close_reason = final_size_error});
+                    Owner !
+                        {quic, self(), {stream_data, StreamId, DeliverData, DeliverFin}};
                 false ->
-                    %% Track FIN position if received
-                    FinalSize =
-                        case Fin of
-                            true -> EndOffset;
-                            false -> ExistingFinalSize
-                        end,
+                    ok
+            end,
 
-                    %% Fast path: in-order delivery with empty buffer
-                    %% Avoids maps:put and extract_contiguous_data for common case
-                    {DeliverData, NewRecvOffset, NewBuffer, DeliverFin} =
-                        case Offset =:= CurrentOffset andalso map_size(RecvBuffer) =:= 0 of
-                            true ->
-                                %% In-order with empty buffer: deliver directly
-                                {Data, EndOffset, RecvBuffer, Fin};
-                            false ->
-                                %% Out-of-order or buffer has data: use buffer path
-                                UpdatedBuffer = maps:put(Offset, Data, RecvBuffer),
-                                {ExtractedData, ExtractedOffset, ExtractedBuffer} =
-                                    extract_contiguous_data(UpdatedBuffer, CurrentOffset),
-                                ExtractedFin =
-                                    FinalSize =/= undefined andalso ExtractedOffset >= FinalSize,
-                                {ExtractedData, ExtractedOffset, ExtractedBuffer, ExtractedFin}
-                        end,
+            NewStream = Stream#stream_state{
+                recv_offset = NewRecvOffset,
+                recv_fin = Stream#stream_state.recv_fin orelse DeliverFin,
+                recv_buffer = NewBuffer,
+                final_size = FinalSize,
+                recv_done =
+                    (DeliverFin andalso gb_trees:is_empty(NewBuffer)) orelse
+                        recv_reset_at_met(Stream, NewRecvOffset) orelse
+                        Stream#stream_state.recv_done
+            },
 
-                    %% Deliver contiguous data to owner
-                    %% RFC 9000: Also deliver FIN-only notification when no data but FIN received
-                    case {DeliverData, DeliverFin, Fin} of
-                        {<<>>, false, _} ->
-                            %% No contiguous data to deliver yet
-                            ok;
-                        {<<>>, true, _} ->
-                            %% FIN-only delivery (all data already delivered)
-                            Owner ! {quic, self(), {stream_data, StreamId, <<>>, true}};
-                        {_, _, _} ->
-                            Owner ! {quic, self(), {stream_data, StreamId, DeliverData, DeliverFin}}
-                    end,
+            NewRecvBufferBytes = RecvBufferBytes + NewBytesReceived - DeliveredBytes,
 
-                    NewStream = Stream#stream_state{
-                        recv_offset = NewRecvOffset,
-                        recv_fin = DeliverFin,
-                        recv_buffer = NewBuffer,
-                        final_size = FinalSize,
-                        recv_done =
-                            (DeliverFin andalso map_size(NewBuffer) =:= 0) orelse
-                                recv_reset_at_met(Stream, NewRecvOffset) orelse
-                                Stream#stream_state.recv_done
-                    },
+            State1 = State#state{
+                streams = maps:put(StreamId, NewStream, Streams),
+                data_received = NewDataReceivedVal,
+                recv_buffer_bytes = NewRecvBufferBytes
+            },
+            %% The stream is reclaimed at the end of this clause (after the
+            %% MAX_STREAM_DATA / MAX_DATA updates, which re-put the stream),
+            %% so a terminal stream is not re-inserted after removal.
 
-                    %% Track connection-level data received - only count NEW bytes, not duplicates
-                    NewBytesReceived =
-                        case IsDuplicate of
-                            true -> 0;
-                            false -> DataSize
-                        end,
-                    NewDataReceivedVal = DataReceived + NewBytesReceived,
-
-                    %% Update receive buffer bytes tracking
-                    %% Net change: add new bytes, subtract delivered bytes
-                    DeliveredBytes = byte_size(DeliverData),
-                    NewRecvBufferBytes = max(
-                        0, RecvBufferBytes + NewBytesReceived - DeliveredBytes
-                    ),
-
-                    State1 = State#state{
-                        streams = maps:put(StreamId, NewStream, Streams),
-                        data_received = NewDataReceivedVal,
-                        recv_buffer_bytes = NewRecvBufferBytes
-                    },
-                    %% The stream is reclaimed at the end of this clause (after the
-                    %% MAX_STREAM_DATA / MAX_DATA updates, which re-put the stream),
-                    %% so a terminal stream is not re-inserted after removal.
-
-                    %% Check if we need to send MAX_STREAM_DATA to allow more data.
-                    %% Trigger when remaining sender headroom (max - delivered) drops
-                    %% below half the configured per-stream window. Using the absolute
-                    %% recv_max_data alone deadlocks once it reaches MaxWindow because
-                    %% NewRecvOffset will eventually catch up but the threshold stops
-                    %% advancing.
-                    MaxWindowForStream = State#state.fc_max_receive_window,
-                    Headroom = max(0, RecvMaxData - NewRecvOffset),
-                    WillSendMaxStreamData = Headroom < (MaxWindowForStream div 2),
-                    Threshold = RecvMaxData - (MaxWindowForStream div 2),
-                    ?LOG_DEBUG(
-                        #{
-                            what => max_stream_data_check,
-                            stream_id => StreamId,
-                            recv_offset => NewRecvOffset,
-                            recv_max_data => RecvMaxData,
-                            threshold => Threshold,
-                            will_send => WillSendMaxStreamData
+            %% Check if we need to send MAX_STREAM_DATA to allow more data.
+            %% Trigger when remaining sender headroom (max - delivered) drops
+            %% below half the configured per-stream window. Using the absolute
+            %% recv_max_data alone deadlocks once it reaches MaxWindow because
+            %% NewRecvOffset will eventually catch up but the threshold stops
+            %% advancing.
+            MaxWindowForStream = State#state.fc_max_receive_window,
+            Headroom = max(0, RecvMaxData - NewRecvOffset),
+            WillSendMaxStreamData = Headroom < (MaxWindowForStream div 2),
+            Threshold = RecvMaxData - (MaxWindowForStream div 2),
+            ?LOG_DEBUG(
+                #{
+                    what => max_stream_data_check,
+                    stream_id => StreamId,
+                    recv_offset => NewRecvOffset,
+                    recv_max_data => RecvMaxData,
+                    threshold => Threshold,
+                    will_send => WillSendMaxStreamData
+                },
+                ?QUIC_LOG_META
+            ),
+            State2 =
+                case WillSendMaxStreamData of
+                    true ->
+                        Now = erlang:monotonic_time(millisecond),
+                        SmoothedRTT = quic_loss:smoothed_rtt(State1#state.loss_state),
+                        MaxWindow = State1#state.fc_max_receive_window,
+                        LastStreamUpdate = State1#state.fc_last_stream_update,
+                        InitialStreamWindow = ?DEFAULT_INITIAL_MAX_STREAM_DATA,
+                        %% Check if consumption is fast (< 4*RTT since last update)
+                        FastConsumption =
+                            case LastStreamUpdate of
+                                undefined ->
+                                    true;
+                                _ ->
+                                    (Now - LastStreamUpdate) <
+                                        (SmoothedRTT * ?AUTO_TUNE_RTT_FACTOR)
+                            end,
+                        %% Slide the window forward relative to the
+                        %% delivered offset, capped at MaxWindow. Without
+                        %% the offset relativization we'd hit MaxWindow
+                        %% once and never advance again — sender stalls.
+                        NewMaxStreamData =
+                            case FastConsumption of
+                                true ->
+                                    %% Double the live window (aggressive)
+                                    NewRecvOffset + min(RecvMaxData * 2, MaxWindow);
+                                false ->
+                                    %% Add one initial window (conservative)
+                                    NewRecvOffset +
+                                        min(
+                                            RecvMaxData + InitialStreamWindow, MaxWindow
+                                        )
+                            end,
+                        UpdatedStream = NewStream#stream_state{
+                            recv_max_data = NewMaxStreamData
                         },
-                        ?QUIC_LOG_META
-                    ),
-                    State2 =
-                        case WillSendMaxStreamData of
-                            true ->
-                                Now = erlang:monotonic_time(millisecond),
-                                SmoothedRTT = quic_loss:smoothed_rtt(State1#state.loss_state),
-                                MaxWindow = State1#state.fc_max_receive_window,
-                                LastStreamUpdate = State1#state.fc_last_stream_update,
-                                InitialStreamWindow = ?DEFAULT_INITIAL_MAX_STREAM_DATA,
-                                %% Check if consumption is fast (< 4*RTT since last update)
-                                FastConsumption =
-                                    case LastStreamUpdate of
-                                        undefined ->
-                                            true;
-                                        _ ->
-                                            (Now - LastStreamUpdate) <
-                                                (SmoothedRTT * ?AUTO_TUNE_RTT_FACTOR)
-                                    end,
-                                %% Slide the window forward relative to the
-                                %% delivered offset, capped at MaxWindow. Without
-                                %% the offset relativization we'd hit MaxWindow
-                                %% once and never advance again — sender stalls.
-                                NewMaxStreamData =
-                                    case FastConsumption of
-                                        true ->
-                                            %% Double the live window (aggressive)
-                                            NewRecvOffset + min(RecvMaxData * 2, MaxWindow);
-                                        false ->
-                                            %% Add one initial window (conservative)
-                                            NewRecvOffset +
-                                                min(
-                                                    RecvMaxData + InitialStreamWindow, MaxWindow
-                                                )
-                                    end,
-                                UpdatedStream = NewStream#stream_state{
-                                    recv_max_data = NewMaxStreamData
-                                },
-                                MaxStreamDataFrame = {max_stream_data, StreamId, NewMaxStreamData},
-                                %% Cache the window SIZE, not the absolute
-                                %% stream offset advertised on the wire. Using
-                                %% the latter makes the connection allowance
-                                %% grow with lifetime bytes and eventually
-                                %% cease sliding.
-                                NewStreamWindow =
-                                    NewMaxStreamData - NewRecvOffset,
-                                %% Update cached max stream recv window
-                                NewCachedMax = max(
-                                    NewStreamWindow,
-                                    State1#state.fc_max_stream_recv_window
-                                ),
-                                State1a = State1#state{
-                                    streams = maps:put(StreamId, UpdatedStream, Streams),
-                                    fc_last_stream_update = Now,
-                                    fc_max_stream_recv_window = NewCachedMax
-                                },
-                                send_frame(MaxStreamDataFrame, State1a);
-                            false ->
-                                State1
-                        end,
+                        MaxStreamDataFrame = {max_stream_data, StreamId, NewMaxStreamData},
+                        %% Cache the window SIZE, not the absolute
+                        %% stream offset advertised on the wire. Using
+                        %% the latter makes the connection allowance
+                        %% grow with lifetime bytes and eventually
+                        %% cease sliding.
+                        NewStreamWindow =
+                            NewMaxStreamData - NewRecvOffset,
+                        %% Update cached max stream recv window
+                        NewCachedMax = max(
+                            NewStreamWindow,
+                            State1#state.fc_max_stream_recv_window
+                        ),
+                        State1a = State1#state{
+                            streams = maps:put(StreamId, UpdatedStream, Streams),
+                            fc_last_stream_update = Now,
+                            fc_max_stream_recv_window = NewCachedMax
+                        },
+                        send_frame(MaxStreamDataFrame, State1a);
+                    false ->
+                        State1
+                end,
 
-                    %% Check if we need to send MAX_DATA for connection-level
-                    %% flow control. MAX_DATA is an absolute offset; the
-                    %% receive window is a size that slides over cumulative
-                    %% bytes. Comparing/capping the absolute value against the
-                    %% maximum window turns that window into a lifetime byte
-                    %% ceiling on a long-lived connection.
-                    %% RTT-based auto-tuning with connection/stream multiplier enforcement
-                    MaxDataLocalVal = State2#state.max_data_local,
-                    ConnWindow = State2#state.fc_conn_recv_window,
-                    ConnHeadroom = max(0, MaxDataLocalVal - NewDataReceivedVal),
-                    State3 =
-                        case ConnHeadroom < (ConnWindow div 2) of
-                            true ->
-                                Now2 = erlang:monotonic_time(millisecond),
-                                SmoothedRTT2 = quic_loss:smoothed_rtt(State2#state.loss_state),
-                                MaxWindow2 = State2#state.fc_max_receive_window,
-                                LastConnUpdate = State2#state.fc_last_conn_update,
-                                InitialConnWindow = ?DEFAULT_INITIAL_MAX_DATA,
-                                %% Check if consumption is fast (< 4*RTT since last update)
-                                FastConsumption2 =
-                                    case LastConnUpdate of
-                                        undefined ->
-                                            true;
-                                        _ ->
-                                            (Now2 - LastConnUpdate) <
-                                                (SmoothedRTT2 * ?AUTO_TUNE_RTT_FACTOR)
-                                    end,
-                                %% Calculate the next window SIZE using the
-                                %% existing RTT-aware growth policy.
-                                %% Ensure connection window >= 1.5x largest stream window
-                                MaxStreamWindow = get_max_stream_recv_window(State2),
-                                MinConnWindow = trunc(
-                                    MaxStreamWindow * ?CONNECTION_FLOW_CONTROL_MULTIPLIER
-                                ),
-                                {NewMaxData, NewWindow} =
-                                    advance_connection_receive_window(
-                                        NewDataReceivedVal,
-                                        ConnWindow,
-                                        MaxWindow2,
-                                        InitialConnWindow,
-                                        MinConnWindow,
-                                        FastConsumption2
-                                    ),
-                                MaxDataFrame = {max_data, NewMaxData},
-                                State2a = send_frame(MaxDataFrame, State2),
-                                State2a#state{
-                                    max_data_local = NewMaxData,
-                                    fc_last_conn_update = Now2,
-                                    fc_conn_recv_window = NewWindow
-                                };
-                            false ->
-                                State2
-                        end,
+            %% Check if we need to send MAX_DATA for connection-level
+            %% flow control. MAX_DATA is an absolute offset; the
+            %% receive window is a size that slides over cumulative
+            %% bytes. Comparing/capping the absolute value against the
+            %% maximum window turns that window into a lifetime byte
+            %% ceiling on a long-lived connection.
+            %% RTT-based auto-tuning with connection/stream multiplier enforcement
+            MaxDataLocalVal = State2#state.max_data_local,
+            ConnWindow = State2#state.fc_conn_recv_window,
+            ConnHeadroom = max(0, MaxDataLocalVal - NewDataReceivedVal),
+            State3 =
+                case ConnHeadroom < (ConnWindow div 2) of
+                    true ->
+                        Now2 = erlang:monotonic_time(millisecond),
+                        SmoothedRTT2 = quic_loss:smoothed_rtt(State2#state.loss_state),
+                        MaxWindow2 = State2#state.fc_max_receive_window,
+                        LastConnUpdate = State2#state.fc_last_conn_update,
+                        InitialConnWindow = ?DEFAULT_INITIAL_MAX_DATA,
+                        %% Check if consumption is fast (< 4*RTT since last update)
+                        FastConsumption2 =
+                            case LastConnUpdate of
+                                undefined ->
+                                    true;
+                                _ ->
+                                    (Now2 - LastConnUpdate) <
+                                        (SmoothedRTT2 * ?AUTO_TUNE_RTT_FACTOR)
+                            end,
+                        %% Calculate the next window SIZE using the
+                        %% existing RTT-aware growth policy.
+                        %% Ensure connection window >= 1.5x largest stream window
+                        MaxStreamWindow = get_max_stream_recv_window(State2),
+                        MinConnWindow = trunc(
+                            MaxStreamWindow * ?CONNECTION_FLOW_CONTROL_MULTIPLIER
+                        ),
+                        {NewMaxData, NewWindow} =
+                            advance_connection_receive_window(
+                                NewDataReceivedVal,
+                                ConnWindow,
+                                MaxWindow2,
+                                InitialConnWindow,
+                                MinConnWindow,
+                                FastConsumption2
+                            ),
+                        MaxDataFrame = {max_data, NewMaxData},
+                        State2a = send_frame(MaxDataFrame, State2),
+                        State2a#state{
+                            max_data_local = NewMaxData,
+                            fc_last_conn_update = Now2,
+                            fc_conn_recv_window = NewWindow
+                        };
+                    false ->
+                        State2
+                end,
 
-                    %% ACK is sent at packet level by maybe_send_ack.
-                    %% Reclaim last: if both directions are now terminal, drop the
-                    %% stream from the map (RFC 9000 §4.6 / memory reclamation).
-                    maybe_reclaim_stream(StreamId, State3)
-                % end of FinalSizeError case
-            end
+            %% ACK is sent at packet level by maybe_send_ack.
+            %% Reclaim last: if both directions are now terminal, drop the
+            %% stream from the map (RFC 9000 §4.6 / memory reclamation).
+            maybe_reclaim_stream(StreamId, State3)
     end.
 
-%% Extract contiguous data from buffer starting at Offset
-%% Returns {Data, NewOffset, UpdatedBuffer}
-%% Uses binary append accumulator - O(1) amortized due to refc binary optimization
-extract_contiguous_data(Buffer, Offset) ->
-    extract_contiguous_data(Buffer, Offset, <<>>).
+reject_stream_range(Reason, Code, Phrase, State) ->
+    Frame = {connection_close, transport, Code, 0, Phrase},
+    emit_close_at_level(select_close_level(app, State), Frame, State#state{close_reason = Reason}).
 
-extract_contiguous_data(Buffer, Offset, Acc) ->
-    case maps:take(Offset, Buffer) of
-        {Data, NewBuffer} ->
-            %% Found data at this offset, continue looking for next chunk
-            %% Binary append is O(1) amortized due to Erlang's pre-allocation
-            NextOffset = Offset + byte_size(Data),
-            extract_contiguous_data(NewBuffer, NextOffset, <<Acc/binary, Data/binary>>);
-        error ->
-            %% No data at this offset (gap in stream)
-            {Acc, Offset, Buffer}
+%% RFC 9000 sections 4.1 and 4.5. A FIN cannot shorten bytes already
+%% delivered or buffered, and even non-FIN data must respect a known end.
+check_stream_range(_, End, _, #stream_state{recv_max_data = Max}) when End > Max ->
+    stream_flow_control_error;
+check_stream_range(_, End, Fin, #stream_state{final_size = Size}) when
+    Size =/= undefined andalso (End > Size orelse (Fin andalso End =/= Size))
+->
+    final_size_error;
+check_stream_range(Offset, End, Fin, #stream_state{recv_offset = Current, recv_buffer = Buffer}) ->
+    Empty = gb_trees:is_empty(Buffer),
+    Start = max(Current, Offset),
+    case
+        Fin andalso
+            (End < Current orelse
+                (not Empty andalso End < element(1, gb_trees:largest(Buffer))))
+    of
+        true -> final_size_error;
+        false when Start >= End -> {0, []};
+        false when Empty andalso Start =:= Current -> {End - Start, contiguous};
+        false -> missing_ranges(Start, End, gb_trees:iterator_from(Start + 1, Buffer), 0, [])
+    end.
+
+%% End offsets let us seek straight to the first possible overlap, even
+%% when a retransmission starts inside an existing fragment.
+missing_ranges(Start, End, _, Added, Ranges) when Start >= End ->
+    {Added, Ranges};
+missing_ranges(Start, End, It, Added, Ranges) ->
+    case gb_trees:next(It) of
+        {NextEnd, Bytes, Next} when NextEnd - byte_size(Bytes) < End ->
+            GapEnd = NextEnd - byte_size(Bytes),
+            case GapEnd > Start of
+                true ->
+                    missing_ranges(
+                        NextEnd,
+                        End,
+                        Next,
+                        Added + GapEnd - Start,
+                        [{Start, GapEnd} | Ranges]
+                    );
+                false ->
+                    missing_ranges(NextEnd, End, Next, Added, Ranges)
+            end;
+        _ ->
+            {Added + End - Start, [{Start, End} | Ranges]}
+    end.
+
+receive_stream_range(contiguous, Data, Offset, Current, Buffer) ->
+    Skip = Current - Offset,
+    {binary:part(Data, Skip, byte_size(Data) - Skip), Buffer};
+receive_stream_range([], _, _, _, Buffer) ->
+    {<<>>, Buffer};
+receive_stream_range(Ranges, Data, Offset, Current, Buffer) ->
+    Updated = lists:foldl(
+        fun({From, Until}, Acc) ->
+            gb_trees:insert(Until, binary:part(Data, From - Offset, Until - From), Acc)
+        end,
+        Buffer,
+        Ranges
+    ),
+    take_contiguous(Current, Updated, <<>>).
+
+take_contiguous(Offset, Buffer, Acc) ->
+    case gb_trees:is_empty(Buffer) of
+        true ->
+            {Acc, Buffer};
+        false ->
+            case gb_trees:smallest(Buffer) of
+                {End, Bytes} when End - byte_size(Bytes) =:= Offset ->
+                    take_contiguous(
+                        End, gb_trees:delete(End, Buffer), <<Acc/binary, Bytes/binary>>
+                    );
+                _ ->
+                    {Acc, Buffer}
+            end
     end.
 
 %% Get the maximum stream receive window across all streams.
@@ -7614,7 +7623,6 @@ do_open_stream(
                 recv_offset = 0,
                 recv_max_data = RecvMaxData,
                 recv_fin = false,
-                recv_buffer = #{},
                 final_size = undefined
             },
             NewState = State#state{
@@ -7665,7 +7673,6 @@ do_open_unidirectional_stream(
                 recv_max_data = 0,
                 % No incoming data expected
                 recv_fin = true,
-                recv_buffer = #{},
                 final_size = undefined
             },
             NewState = State#state{

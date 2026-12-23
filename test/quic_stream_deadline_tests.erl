@@ -43,7 +43,6 @@ record_fields_exist() ->
         recv_offset = 0,
         recv_max_data = 65536,
         recv_fin = false,
-        recv_buffer = #{},
         deadline = undefined,
         deadline_timer = undefined,
         deadline_action = both,
@@ -101,8 +100,7 @@ action_types_valid() ->
         send_buffer = [],
         recv_offset = 0,
         recv_max_data = 65536,
-        recv_fin = false,
-        recv_buffer = #{}
+        recv_fin = false
     },
     ?assertEqual(both, Stream#stream_state.deadline_action).
 
@@ -185,8 +183,7 @@ default_error_code() ->
         send_buffer = [],
         recv_offset = 0,
         recv_max_data = 65536,
-        recv_fin = false,
-        recv_buffer = #{}
+        recv_fin = false
     },
     ?assertEqual(16#FF, Stream#stream_state.deadline_error_code),
     ?assertEqual(?QUIC_STREAM_DEADLINE_EXCEEDED, Stream#stream_state.deadline_error_code).
@@ -204,7 +201,6 @@ custom_error_code_in_record() ->
         recv_offset = 0,
         recv_max_data = 65536,
         recv_fin = false,
-        recv_buffer = #{},
         deadline_error_code = CustomCode
     },
     ?assertEqual(CustomCode, Stream#stream_state.deadline_error_code).
@@ -234,7 +230,6 @@ deadline_fields_settable() ->
         recv_offset = 0,
         recv_max_data = 65536,
         recv_fin = false,
-        recv_buffer = #{},
         deadline = Now + 10000,
         deadline_timer = TimerRef,
         deadline_action = notify,
@@ -257,7 +252,6 @@ deadline_cleared_on_close() ->
         recv_offset = 0,
         recv_max_data = 65536,
         recv_fin = false,
-        recv_buffer = #{},
         deadline = 12345,
         deadline_timer = make_ref(),
         deadline_action = notify,
@@ -287,8 +281,7 @@ multiple_deadline_updates() ->
         send_buffer = [],
         recv_offset = 0,
         recv_max_data = 65536,
-        recv_fin = false,
-        recv_buffer = #{}
+        recv_fin = false
     },
 
     %% First update

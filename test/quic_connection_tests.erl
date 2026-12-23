@@ -357,6 +357,95 @@ send_queue_bytes_in_state_test() ->
     quic_connection:close(Pid, normal),
     timer:sleep(100).
 
+%% Retransmission can combine an already delivered request with the beginning
+%% of the next. Replay the observed frame boundaries without packet timing.
+stream_overlap_test() ->
+    Text = binary:copy(<<"0123456789">>, 98),
+    check_stream_frames(Text, [
+        {0, 77, false, 77, 0, false},
+        {0, 97, false, 97, 0, false},
+        {97, 876, false, 973, 0, false},
+        {97, 876, false, 973, 0, false},
+        {972, 1, true, 973, 0, true}
+    ]),
+    %% A gap, two buffered ranges, a shorter duplicate, then an overlapping
+    %% frame joining both ranges. FIN must wait for the missing prefix.
+    check_stream_frames(Text, [
+        {10, 10, false, 0, 10, false},
+        {30, 10, true, 0, 20, false},
+        {10, 3, false, 0, 20, false},
+        {8, 24, false, 0, 32, false},
+        {0, 14, false, 40, 0, true},
+        {20, 20, true, 40, 0, false}
+    ]).
+
+check_stream_frames(Text, Frames) ->
+    Opts = #{max_receive_window => ?DEFAULT_INITIAL_MAX_STREAM_DATA},
+    {ok, Pid} = quic_connection:start_link("127.0.0.1", 4433, Opts, self()),
+    try
+        lists:foldl(
+            fun({Offset, Length, Fin, Through, Buffered, Finished}, Previous) ->
+                Frame = {stream, 1, Offset, binary:part(Text, Offset, Length), Fin},
+                sys:replace_state(Pid, fun({Name, State}) ->
+                    {Name, quic_connection:process_frame(app, Frame, State)}
+                end),
+                {_, Info} = quic_connection:get_state(Pid),
+                ?assertEqual(Through + Buffered, maps:get(data_received, Info)),
+                ?assertEqual(Buffered, maps:get(recv_buffer_bytes, Info)),
+                Events = stream_deliveries(Pid),
+                Expected = [
+                    {binary:part(Text, Previous, Through - Previous), Finished}
+                 || Through > Previous orelse Finished
+                ],
+                ?assertEqual(Expected, Events),
+                Through
+            end,
+            0,
+            Frames
+        )
+    after
+        quic_connection:close(Pid, normal)
+    end.
+
+%% The last bytes arrive first. A rejected frame that would have filled
+%% the gap must never drain the buffer or deliver a partial stream.
+stream_range_validation_test() ->
+    Opts = #{max_receive_window => 16, max_stream_data_bidi_local => 16, max_data => 12},
+    {ok, Pid} = quic_connection:start_link("127.0.0.1", 4433, Opts, self()),
+    try
+        {_, Initial} = sys:get_state(Pid),
+        Frame = fun(State, Offset, Length, Fin) ->
+            Data = binary:copy(<<"a">>, Length),
+            quic_connection:process_frame(app, {stream, 1, Offset, Data, Fin}, State)
+        end,
+        Buffered = Frame(Initial, 8, 4, false),
+        Known = Frame(Initial, 8, 4, true),
+        ?assertEqual([], stream_deliveries(self())),
+        lists:foreach(
+            fun({State, Length, Fin, Reason}) ->
+                Rejected = Frame(State, 0, Length, Fin),
+                ?assertEqual(Reason, quic_connection:test_close_reason(Rejected)),
+                ?assertEqual([], stream_deliveries(self()))
+            end,
+            [
+                {Buffered, 17, false, stream_flow_control_error},
+                {Buffered, 13, false, connection_flow_control_error},
+                {Buffered, 8, true, final_size_error},
+                {Known, 8, true, final_size_error},
+                {Known, 13, false, final_size_error}
+            ]
+        )
+    after
+        quic_connection:close(Pid, normal)
+    end.
+
+stream_deliveries(Pid) ->
+    receive
+        {quic, Pid, {stream_opened, 1}} -> stream_deliveries(Pid);
+        {quic, Pid, {stream_data, 1, Data, Fin}} -> [{Data, Fin} | stream_deliveries(Pid)]
+    after 0 -> []
+    end.
+
 %% Test that recv_buffer_bytes is tracked in connection state
 recv_buffer_bytes_in_state_test() ->
     {ok, Pid} = quic_connection:start_link("127.0.0.1", 4433, #{}, self()),
